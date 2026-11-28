@@ -19,7 +19,7 @@
 #
 # Works with bash 3.2+ (macOS) and GNU or BSD userlands.
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 set -o pipefail
 
 # --------------------------------------------------------------------------- paths
