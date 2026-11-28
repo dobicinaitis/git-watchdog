@@ -5,14 +5,17 @@
 # While a process matching one of the configured names is running, every remote of
 # every repository found under the configured source directories is switched to
 # read-only mode:
-#   * its fetch URL is replaced with an HTTPS URL carrying a read-only token
-#     (when a token is configured for the remote's host),
+#   * its fetch URL is replaced with a plain HTTPS URL, and a
+#     [credential "<that URL>"] section makes Git ask git-watchdog itself
+#     ("git-watchdog credential") for the read-only token of the remote's host
+#     (when a token is configured for it),
 #   * pushing is disabled by pointing pushurl at an unusable URL.
 # When the processes are gone, the original configuration is restored.
 #
 # The daemon is stateless: the original URLs are kept in each repository's own
-# config under the [git-watchdog "<remote>"] section, so the current state can be
-# derived from Git config at any time and reverted exactly.
+# config under the [git-watchdog "<remote>"] section, and any credential section
+# of the user's that had to make way under [git-watchdog-credential "<URL>"], so
+# the current state can be derived from Git config at any time and reverted exactly.
 #
 # Works with bash 3.2+ (macOS) and GNU or BSD userlands.
 
@@ -52,6 +55,8 @@ STATE_SECTION="git-watchdog"
 # Push URL used while in read-only mode. Git fails with
 # "unable to find remote helper for 'git-watchdog-read-only'", which names the culprit.
 BLOCKED_PUSH_URL="git-watchdog-read-only://push-disabled-while-read-only-mode-is-active"
+# Git config section holding the saved original [credential "<URL>"] settings.
+CRED_STATE_SECTION="git-watchdog-credential"
 
 REQUIRED_TOOLS="git awk sed grep find od pgrep ps sort date sleep mkdir mktemp rm mv chmod ln id tr wc tail cat dirname basename nohup"
 
@@ -169,18 +174,6 @@ git_unset_all() {
         return 1
     fi
     return 0
-}
-
-urlencode() {
-    local LC_ALL=C s="$1" out="" c i
-    for ((i = 0; i < ${#s}; i++)); do
-        c="${s:i:1}"
-        case "$c" in
-            [a-zA-Z0-9._~-]) out="$out$c" ;;
-            *) printf -v c '%%%02X' "'$c"; out="$out$c" ;;
-        esac
-    done
-    printf '%s' "$out"
 }
 
 expand_path() {
@@ -396,7 +389,7 @@ process-name-matchers:
 # remote:
 #   gitlab.com:
 #     read-only-token: glpat-xxxxxxxxxxxxxxxxxxxx
-#     username: oauth2          # optional, user name for the HTTPS URL
+#     username: oauth2          # optional, user name sent with the token
 #     exclude:                  # optional, project paths (globs) to leave alone
 #       - group/project
 remote:
@@ -540,14 +533,17 @@ EOF
     return 1
 }
 
-# Build the read-only URL for the parsed remote (uses URL_* and RC_*).
+# Build the read-only URL for the parsed remote (uses URL_* and RC_*). It carries
+# no credentials: the [credential "<this URL>"] section written next to it has
+# Git ask "git-watchdog credential" for the token. Being scoped to the full URL
+# (not just the host), the section leaves excluded projects on the same host alone.
 read_only_url() {
     local scheme="https" authority
     [ "$URL_SCHEME" = "http" ] && scheme="http"
     authority="$URL_HOST"
     case "$URL_SCHEME" in http | https) [ -n "$URL_PORT" ] && authority="$URL_HOST:$URL_PORT" ;; esac
     case "$RC_KEY" in *:*) authority="$RC_KEY" ;; esac
-    printf '%s://%s:%s@%s/%s' "$scheme" "$(urlencode "${RC_USER:-oauth2}")" "$(urlencode "$RC_TOKEN")" "$authority" "$URL_PATH"
+    printf '%s://%s/%s' "$scheme" "$authority" "$URL_PATH"
 }
 
 # -------------------------------------------------------------- process matching
@@ -596,7 +592,7 @@ repositories() {
 # ("key value" lines), read once per repository.
 
 read_repo_config() {
-    REPO_CFG="$(git -C "$1" config --local --get-regexp "^((remote|$STATE_SECTION)\\..*\\.(url|pushurl|key)|$STATE_SECTION\\.snooze-until)\$" 2>/dev/null)" || REPO_CFG=""
+    REPO_CFG="$(git -C "$1" config --local --get-regexp "^((remote|$STATE_SECTION)\\..*\\.(url|pushurl|key)|$CRED_STATE_SECTION\\..*\\.key|$STATE_SECTION\\.snooze-until)\$" 2>/dev/null)" || REPO_CFG=""
 }
 
 # cfg_get VAR KEY - all values of KEY in REPO_CFG, newline separated, into VAR.
@@ -736,6 +732,273 @@ EOF
     printf -v "$1" '%s' "$_out"
 }
 
+# ------------------------------------------------------------ credential helper
+# While a remote is in read-only mode with a token, its token-free fetch URL gets
+# a section of its own in the repository's config:
+#
+#   [credential "https://gitlab.com/group/app.git"]
+#       helper =
+#       helper = /snap/bin/git-watchdog credential
+#
+# The empty helper drops every helper configured before it (global, keychain),
+# so Git neither sends the user's own credentials nor stores the read-only token
+# in their keychain (or erases their entry there). "git-watchdog credential get"
+# then answers with the token from git-watchdog's config. The section is scoped
+# to the full URL, so other projects on the same host (excluded ones) keep the
+# user's own credentials.
+# A section of the user's with that exact name is saved first, masked like the
+# URLs, in [git-watchdog-credential "<URL>"] (key, one "entry" per original
+# "name=value" in order, then "saved = present|absent", written last), and put
+# back when read-only mode ends. Sections without a saved state are never
+# touched: repositories switched to read-only mode by git-watchdog 0.4 or older
+# have the token in the remote URL and no credential section of ours.
+
+CRED_WANTED="" # newline separated URLs that need our section (current repository)
+HELPER_CMD=""  # cached helper_command
+
+# cred_want URL - note that URL needs our credential section.
+cred_want() {
+    [ -n "$1" ] || return 0
+    case "$NL$CRED_WANTED$NL" in *"$NL$1$NL"*) return 0 ;; esac
+    CRED_WANTED="$CRED_WANTED${CRED_WANTED:+$NL}$1"
+}
+
+# The command snapd puts on PATH for this snap; never $SNAP/... (a revision directory).
+snap_command() {
+    printf '%s/bin/%s' "$SNAP_ROOT" "${SNAP_INSTANCE_NAME:-${SNAP_NAME:-git-watchdog}}"
+}
+
+# shell_quote TEXT - TEXT as a single-quoted shell word.
+shell_quote() {
+    local q="'" s="$1"
+    printf "'%s'" "${s//$q/$q\\$q$q}"
+}
+
+# helper_command - the value of the second "helper" line: this program, by an
+# absolute path that survives updates, plus the config file when it is not the
+# default one (Git runs the helper without git-watchdog's environment).
+helper_command() {
+    local prog cfg default safe='^[A-Za-z0-9_./@%+,:=-]+$'
+    if [ -z "$HELPER_CMD" ]; then
+        if [ -n "${SNAP:-}" ]; then
+            prog="$(snap_command)"
+            default="${SNAP_USER_COMMON:-$REAL_HOME/snap/git-watchdog/common}/config.yaml"
+        else
+            prog="$SELF"
+            default="$REAL_HOME/.config/git-watchdog/config.yaml"
+        fi
+        cfg="$CONFIG_FILE"
+        case "$cfg" in /*) ;; *) cfg="$PWD/$cfg" ;; esac
+        [ "$cfg" = "$default" ] && cfg=""
+        # Git runs the value through the shell with the action appended. A value
+        # starting with "/" is used as is; anything else needs the "!" form.
+        if [[ $prog =~ $safe ]] && { [ -z "$cfg" ] || [[ $cfg =~ $safe ]]; }; then
+            HELPER_CMD="$prog credential${cfg:+ --config $cfg}"
+        else
+            HELPER_CMD="!$(shell_quote "$prog") credential"
+            [ -n "$cfg" ] && HELPER_CMD="$HELPER_CMD --config $(shell_quote "$cfg")"
+        fi
+    fi
+    printf '%s' "$HELPER_CMD"
+}
+
+# read_cred_config REPO - load the repository's credential.* and
+# git-watchdog-credential.* entries, in file order, into CK (key), CV (value)
+# and CH (1 when the entry has a value; "useHttpPath" alone has none).
+read_cred_config() {
+    local rec n=0
+    CK=() CV=() CH=()
+    while IFS= read -r -d '' rec; do
+        case "$rec" in
+            *"$NL"*) CK[n]="${rec%%"$NL"*}" CV[n]="${rec#*"$NL"}" CH[n]=1 ;;
+            *) CK[n]="$rec" CV[n]="" CH[n]="" ;;
+        esac
+        n=$((n + 1))
+    done < <(git -C "$1" config --local --null --get-regexp "^(credential|$CRED_STATE_SECTION)\\." 2>/dev/null)
+}
+
+# cred_indexes SECTION URL - indexes of the SECTION.URL.<name> entries. Plain
+# string matching, so dots in URL need no escaping, and the variable name may
+# not contain a dot ("…/app.git" never matches the section "…/app.git.bak").
+cred_indexes() {
+    local i=0 prefix="$1.$2." rest
+    while [ "$i" -lt "${#CK[@]}" ]; do
+        rest="${CK[i]#"$prefix"}"
+        if [ "$rest" != "${CK[i]}" ] && [ -n "$rest" ]; then
+            case "$rest" in *.*) ;; *) printf '%s\n' "$i" ;; esac
+        fi
+        i=$((i + 1))
+    done
+}
+
+# cred_value VAR URL NAME - value of git-watchdog-credential.URL.NAME (the first one).
+cred_value() {
+    local _i _out=""
+    for _i in $(cred_indexes "$CRED_STATE_SECTION" "$2"); do
+        if [ "${CK[_i]}" = "$CRED_STATE_SECTION.$2.$3" ]; then
+            _out="${CV[_i]}"
+            break
+        fi
+    done
+    printf -v "$1" '%s' "$_out"
+}
+
+# URLs that have saved credential state (complete or not), in REPO_CFG.
+cfg_cred_urls() {
+    local k u
+    while IFS= read -r k; do
+        k="${k%% *}"
+        case "$k" in
+            "$CRED_STATE_SECTION".*.key) u="${k#"$CRED_STATE_SECTION".}"; printf '%s\n' "${u%.key}" ;;
+        esac
+    done <<EOF
+$REPO_CFG
+EOF
+}
+
+# git_remove_section REPO SECTION - remove SECTION; a missing one is fine.
+git_remove_section() {
+    local out
+    [ -n "$DRY_RUN" ] && return 0
+    out="$(git -C "$1" config --local --remove-section "$2" 2>&1)" && return 0
+    case "$out" in *"no such section"*) return 0 ;; esac
+    log ERROR "$1: failed to remove section $2: $out"
+    return 1
+}
+
+# ensure_cred_section REPO URL - save the user's section once, then make sure ours is current.
+ensure_cred_section() {
+    local repo="$1" url="$2" saved idx key masked entry n=0 name names=""
+    local -a own
+    own=()
+    for idx in $(cred_indexes credential "$url"); do
+        own[n]="$idx"
+        n=$((n + 1))
+    done
+    cred_value saved "$url" saved
+
+    if [ -z "$saved" ]; then
+        announce "$repo" "install credential helper for $url${own[0]:+ (saving your own settings for it)}"
+        # A key without "saved" is left over from an interrupted run: start over.
+        if [ -n "$(cred_indexes "$CRED_STATE_SECTION" "$url")" ]; then
+            git_remove_section "$repo" "$CRED_STATE_SECTION.$url" || return 1
+        fi
+        key="$(new_key)" || return 1
+        git_write "$repo" "save credential settings for $url" config --local "$CRED_STATE_SECTION.$url.key" "$key" || return 1
+        for idx in ${own[@]+"${own[@]}"}; do
+            entry="${CK[idx]#"credential.$url."}"
+            [ -n "${CH[idx]}" ] && entry="$entry=${CV[idx]}"
+            mask_value masked "$key" "$entry"
+            git_write "$repo" "save credential settings for $url" config --local --add "$CRED_STATE_SECTION.$url.entry" "$masked" || return 1
+        done
+        saved=absent
+        [ "$n" -gt 0 ] && saved=present
+        # Written last: it marks the saved state as complete.
+        git_write "$repo" "save credential settings for $url" config --local "$CRED_STATE_SECTION.$url.saved" "$saved" || return 1
+    elif [ "$n" -eq 2 ] && [ "${CK[own[0]]}" = "credential.$url.helper" ] && [ -n "${CH[own[0]]}" ] &&
+        [ -z "${CV[own[0]]}" ] && [ "${CK[own[1]]}" = "credential.$url.helper" ] &&
+        [ "${CV[own[1]]}" = "$(helper_command)" ]; then
+        return 0 # already current
+    else
+        # The program moved, or someone changed our section while in read-only mode.
+        announce "$repo" "refresh credential helper for $url"
+        for idx in ${own[@]+"${own[@]}"}; do
+            name="${CK[idx]#"credential.$url."}"
+            [ "$name" = helper ] && continue
+            case "$NL$names$NL" in *"$NL$name$NL"*) ;; *) names="$names${names:+$NL}$name" ;; esac
+        done
+        [ -n "$names" ] && log WARN "$repo: dropping settings added to the credential section of $url while in read-only mode: $(printf '%s' "$names" | tr '\n' ' ')"
+    fi
+
+    if [ "$n" -gt 0 ]; then
+        git_remove_section "$repo" "credential.$url" || return 1
+    fi
+    git_write "$repo" "reset the credential helpers for $url" config --local --add "credential.$url.helper" "" &&
+        git_write "$repo" "add the credential helper for $url" config --local --add "credential.$url.helper" "$(helper_command)"
+}
+
+# restore_cred_section REPO URL - put the user's own section back, or just remove ours.
+restore_cred_section() {
+    local repo="$1" url="$2" saved key idx name value
+    cred_value saved "$url" saved
+    if [ -z "$saved" ]; then
+        # Interrupted before our section was written: only the partial state is ours.
+        announce "$repo" "drop incomplete saved credential settings for $url"
+        git_remove_section "$repo" "$CRED_STATE_SECTION.$url"
+        return
+    fi
+    announce "$repo" "restore credential settings for $url"
+    cred_value key "$url" key
+    # Every step can be repeated: an interrupted restore is simply done again.
+    git_remove_section "$repo" "credential.$url" || return 1
+    if [ "$saved" = present ]; then
+        for idx in $(cred_indexes "$CRED_STATE_SECTION" "$url"); do
+            [ "${CK[idx]}" = "$CRED_STATE_SECTION.$url.entry" ] || continue
+            unmask_value value "$key" "${CV[idx]}"
+            case "$value" in
+                *=*) name="${value%%=*}" value="${value#*=}" ;;
+                *) name="$value" value=true ;; # "git config" cannot write a key without a value
+            esac
+            git_write "$repo" "restore credential settings for $url" config --local --add "credential.$url.$name" "$value" || return 1
+        done
+    fi
+    git_remove_section "$repo" "$CRED_STATE_SECTION.$url"
+}
+
+# reconcile_credentials REPO - our section for each URL in CRED_WANTED, the
+# user's own settings back everywhere else. Uses REPO_CFG.
+reconcile_credentials() {
+    local repo="$1" saved_urls url
+    saved_urls="$(cfg_cred_urls)"
+    [ -n "$CRED_WANTED" ] || [ -n "$saved_urls" ] || return 0
+    read_cred_config "$repo"
+    while IFS= read -r url; do
+        [ -n "$url" ] || continue
+        case "$NL$CRED_WANTED$NL" in *"$NL$url$NL"*) continue ;; esac
+        restore_cred_section "$repo" "$url"
+    done <<EOF
+$saved_urls
+EOF
+    while IFS= read -r url; do
+        [ -n "$url" ] && ensure_cred_section "$repo" "$url"
+    done <<EOF
+$CRED_WANTED
+EOF
+}
+
+# "git-watchdog credential [--config FILE] get|store|erase": the Git credential
+# helper. "get" answers with the read-only token configured for the host Git
+# asks about; "store" and "erase" are ignored (the token lives in the config).
+cmd_credential() {
+    local action="" line protocol="" host=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config) CONFIG_FILE="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+            *) action="$1"; shift ;;
+        esac
+    done
+    if [ "$action" != get ]; then
+        cat >/dev/null
+        return 0
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || break
+        case "$line" in
+            protocol=*) protocol="${line#protocol=}" ;;
+            host=*) host="${line#host=}" ;;
+        esac
+    done
+    case "$protocol" in http | https) ;; *) return 0 ;; esac
+    [ -n "$host" ] || return 0
+    LOG_DISABLED=1 # never write the log from inside Git
+    load_config >/dev/null 2>&1 || return 0
+    [ -n "$CFG_REMOTES" ] || return 0 # no hosts configured: no tokens
+    URL_SCHEME="$protocol" URL_HOST="${host%%:*}" URL_PORT=""
+    case "$host" in *:*) URL_PORT="${host#*:}" ;; esac
+    remote_config_for && [ -n "$RC_TOKEN" ] || return 0
+    printf 'username=%s\npassword=%s\n' "${RC_USER:-oauth2}" "$RC_TOKEN"
+}
+
 # ----------------------------------------------------------------- reconciling
 
 # announce REPO ACTION - log an action, or what would be done in dry-run mode.
@@ -843,15 +1106,20 @@ reconcile_remote() {
             git_write "$repo" "drop saved state of remote '$name'" config --local --remove-section "$STATE_SECTION.$name"
         elif [ -z "$wanted" ]; then
             revert_remote "$repo" "$name"
-        elif [ "$urls" != "$wanted" ] || [ "$pushes" != "$BLOCKED_PUSH_URL" ]; then
-            # Already read-only, but the token or the config changed.
-            announce "$repo" "refresh read-only settings of remote '$name'${ro_url:+ ($ro_url)}"
-            set_values "$repo" "remote.$name.url" "$wanted" &&
-                set_values "$repo" "remote.$name.pushurl" "$BLOCKED_PUSH_URL"
+        else
+            cred_want "$ro_url"
+            if [ "$urls" != "$wanted" ] || [ "$pushes" != "$BLOCKED_PUSH_URL" ]; then
+                # Already read-only, but the config changed (or the remote still has
+                # the token in its URL, as git-watchdog 0.4 and older wrote it).
+                announce "$repo" "refresh read-only settings of remote '$name'${ro_url:+ ($ro_url)}"
+                set_values "$repo" "remote.$name.url" "$wanted" &&
+                    set_values "$repo" "remote.$name.pushurl" "$BLOCKED_PUSH_URL"
+            fi
         fi
     elif [ "$pushes" = "$BLOCKED_PUSH_URL" ]; then
         return 0 # renamed while read-only, without a unique saved state (warned)
     elif [ -n "$wanted" ]; then
+        cred_want "$ro_url"
         mask_remote "$repo" "$name" "$urls" "$pushes" "$ro_url"
     fi
 }
@@ -859,6 +1127,7 @@ reconcile_remote() {
 # reconcile_repository REPO ACTIVE(1|"")
 reconcile_repository() {
     local repo="$1" active="$2" names name snooze now
+    CRED_WANTED=""
     read_repo_config "$repo"
     [ -n "$REPO_CFG" ] || return 0
 
@@ -891,6 +1160,8 @@ reconcile_repository() {
     done <<EOF
 $names
 EOF
+    # After the remotes, so pushing is blocked first; a failure is retried next time.
+    reconcile_credentials "$repo"
 }
 
 # reconcile ACTIVE(1|"") - bring every repository to the wanted state.
@@ -1439,6 +1710,10 @@ cmd_snooze() {
     done <<EOF
 $names
 EOF
+    # Bring back the user's own credential settings too, so pushing over HTTPS
+    # uses their credentials rather than the read-only token.
+    CRED_WANTED=""
+    reconcile_credentials "$repo"
     if [ "$ERRORS" -gt 0 ]; then
         snooze_end "$repo" "snooze failed" 2>/dev/null
         die "could not restore the original remotes, $(log_hint)"
@@ -1487,7 +1762,7 @@ cmd_create_test_environment() {
     fi
     mkdir -p "$dir/test-repos" "$dir/remotes" "$dir/run" || die "cannot create $dir"
 
-    if ! { test_env_repo app git@gitlab.com:demo/app.git "https://oauth2:$TEST_ENV_TOKEN@gitlab.com/demo/app.git" &&
+    if ! { test_env_repo app git@gitlab.com:demo/app.git https://gitlab.com/demo/app.git &&
         test_env_repo tool https://git.example.com/demo/tool.git &&
         test_env_repo excluded git@gitlab.com:demo/excluded.git; }; then
         die "could not create the test repositories in $dir"
@@ -1506,7 +1781,7 @@ check-interval: 1
 rescan-interval: 10
 
 remote:
-  gitlab.com:                   # app: read-only token URL, pushing blocked
+  gitlab.com:                   # app: token-free HTTPS URL + credential helper, pushing blocked
     read-only-token: $TEST_ENV_TOKEN
     exclude:
       - demo/excluded           # excluded: left alone
@@ -1530,7 +1805,7 @@ EOF
     report ok "Fake process" "$(tilde "$agent")"
 
     program="$SELF"
-    [ -n "${SNAP:-}" ] && program="/snap/bin/${SNAP_INSTANCE_NAME:-git-watchdog}"
+    [ -n "${SNAP:-}" ] && program="$(snap_command)"
     cat >"$dir/env.sh" <<EOF
 # Source this file to point git-watchdog at the test environment:
 #   . $(tilde "$dir")/env.sh
@@ -1556,7 +1831,8 @@ A repository to try things in, and the test environment's status and log:
   cat "\$TEST_ENV/run/git-watchdog-\$(id -u).log"
 
 Repositories (each remote is a local bare repository under remotes/):
-  app        gitlab.com, read-only token URL while active, pushing blocked
+  app        gitlab.com, token-free HTTPS URL and git-watchdog credential
+             helper while active, pushing blocked
   tool       git.example.com, no token: pushing blocked, fetch URL kept
   excluded   excluded in the config, never changed
 
@@ -2034,6 +2310,12 @@ EOF
 main() {
     local cmd="" args="" a
     local -a rest
+    # Called by Git as a credential helper: no UI, nothing but the protocol on stdout.
+    if [ "${1:-}" = credential ]; then
+        shift
+        cmd_credential "$@"
+        return 0
+    fi
     rest=()
     for a in "$@"; do
         case "$a" in

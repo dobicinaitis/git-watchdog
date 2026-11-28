@@ -43,6 +43,7 @@ apps:
       GIT_TEMPLATE_DIR: $SNAP/usr/share/git-core/templates
     plugs:
       - home           # Git repositories under $HOME
+      - network        # run as Git's credential helper ("git-watchdog credential")
       - system-observe # see other processes (pgrep/ps)
       # plugs for the zenity dialog of "git watchdog snooze":
       - desktop

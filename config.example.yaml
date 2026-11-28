@@ -23,7 +23,7 @@ process-name-matchers:
 # remote:
 #   gitlab.com:
 #     read-only-token: glpat-xxxxxxxxxxxxxxxxxxxx
-#     username: oauth2          # optional, user name for the HTTPS URL
+#     username: oauth2          # optional, user name sent with the token
 #     exclude:                  # optional, project paths (globs) to leave alone
 #       - group/project
 remote:

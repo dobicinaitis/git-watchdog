@@ -8,7 +8,11 @@ These steps install `git-watchdog` from a Git checkout instead of the snap. For 
 > but a full macOS setup (process names, shell completion, starting at login) hasn't been verified. If you use macOS
 > and want to help, contributions are welcome.
 
-Requirements: `bash` (3.2+), `git`, `pgrep`/`ps`, and standard POSIX tools such as `awk` and `od`.
+Requirements: `bash` (3.2+), `git` (2.9+), `pgrep`/`ps`, and standard POSIX tools such as `awk` and `od`.
+
+While read-only mode is active, repositories use the script itself, by its absolute path, as the credential helper for
+their read-only URLs (see [How it works](../README.md#how-it-works)). If you move the checkout, run `git watchdog sync`
+to update that path in the repositories. The daemon also does this on its next rescan.
 
 ```bash
 git clone git@github.com:dobicinaitis/git-watchdog.git

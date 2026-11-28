@@ -35,7 +35,15 @@ The `env.sh` file points `GIT_WATCHDOG_CONFIG` and `GIT_WATCHDOG_RUN_DIR` at the
 
 > [!NOTE]
 > If your regular config watches `$HOME`, your regular daemon also finds the test repositories and switches them to
-> read-only mode while a real monitored processes runs. Stop it using `git watchdog stop` while you test.
+> read-only mode while a real monitored processes runs. Stop it using `git watchdog stop` while you test. Otherwise the
+> two daemons also keep rewriting each other's credential helper line, since each passes its own config file to it.
+
+Because each test remote is a local bare repository (via `url.<bare>.insteadOf`), Git never asks the credential helper
+there. To try the helper itself, ask Git directly:
+
+```bash
+printf 'url=https://gitlab.com/demo/app.git\n\n' | git -C "$TEST_ENV/test-repos/app" credential fill
+```
 
 ```bash
 "$TEST_ENV/fake-monitored-process" &   # read-only mode on

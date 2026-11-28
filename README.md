@@ -19,18 +19,33 @@ not a determined attacker; see [Security notes](#security-notes).
 
 The daemon watches the process list and switches each matching remote between two states:
 
-|                      | Normal                     | Read-only mode                         |
-|----------------------|----------------------------|----------------------------------------|
-| **When**             | no watched process running | a watched process is running           |
-| **Fetch** (`url`)    | your original URL          | HTTPS URL with the read-only token     |
-| **Push** (`pushurl`) | your original setting      | `git-watchdog-read-only://…` (blocked) |
+|                      | Normal                     | Read-only mode                                         |
+|----------------------|----------------------------|--------------------------------------------------------|
+| **When**             | no watched process running | a watched process is running                           |
+| **Fetch** (`url`)    | your original URL          | HTTPS URL without credentials                          |
+| **Credentials**      | your own helpers           | the read-only token, from git-watchdog's helper        |
+| **Push** (`pushurl`) | your original setting      | `git-watchdog-read-only://…` (blocked)                 |
 
 For example, an SSH remote on GitLab becomes:
 
 ```text
-url      git@gitlab.com:group/app.git  →  https://oauth2:<token>@gitlab.com/group/app.git
+url      git@gitlab.com:group/app.git  →  https://gitlab.com/group/app.git
 pushurl  (unset)                       →  git-watchdog-read-only://push-disabled-while-read-only-mode-is-active
 ```
+
+and the repository gets a credential section for exactly that URL:
+
+```ini
+[credential "https://gitlab.com/group/app.git"]
+    helper =
+    helper = /snap/bin/git-watchdog credential
+```
+
+The empty `helper =` drops the helpers configured before it (for example your keychain), so Git neither sends your own
+credentials nor stores the read-only token in your keychain. `git-watchdog credential` then answers with the token for
+the host from git-watchdog's config, so rotating a token needs no change to any repository. The section is scoped to
+the remote's full URL rather than the whole host, so [excluded](#configuration) projects on the same host keep using
+your own credentials. Outside the snap, the helper is the absolute path of the script.
 
 Fetching and pulling keep working without your SSH keys, while `git push` fails with:
 
@@ -38,7 +53,7 @@ Fetching and pulling keep working without your SSH keys, while `git push` fails 
 fatal: unable to find remote helper for 'git-watchdog-read-only'
 ```
 
-When the last watched process exits, `url` and `pushurl` are restored exactly as they were.
+When the last watched process exits, `url`, `pushurl` and the credential settings are restored exactly as they were.
 
 ### Details
 
@@ -51,6 +66,19 @@ There is no separate state file. The original values are saved, masked, in each 
     key = 29f246bdbad15494a6166a1c3cf8af50
     url = gwd1:4e9b32fdddb820f8c774447f539595375b9d33cd95b024e488710368
 ```
+
+If the repository already has a credential section for the read-only URL, it is saved the same way before
+git-watchdog's own section replaces it, and put back when read-only mode ends:
+
+```ini
+[git-watchdog-credential "https://gitlab.com/group/app.git"]
+    key = 81ac56e8b4f2e7d1c0a9b3f45d6e7f80
+    entry = gwd1:5b0a1e5924e2b7725d0d733c
+    saved = present
+```
+
+`saved = absent` records that there was no such section. Other credential sections, such as one for the whole host,
+are never changed.
 
 A remote is in read-only mode exactly when this saved `url` exists, so the state can always be read from Git itself.
 If the daemon crashes or restarts, it simply converges back to the correct state.
@@ -204,6 +232,8 @@ Anchors, multiline strings, and inline maps are not supported.
 | `/tmp/git-watchdog-<uid>.log`             | Log (rotated at 1 MiB); snap: see [Snap specifics](docs/snap-specifics.md#configuration-and-log) |
 | `/tmp/git-watchdog-<uid>.lock/`           | Daemon lock and PID                                                                              |
 | `.git/config` `[git-watchdog "<remote>"]` | Masked original URLs and their key while read-only mode is active                                |
+| `.git/config` `[credential "<url>"]`      | git-watchdog's credential helper for a read-only URL while read-only mode is active              |
+| `.git/config` `[git-watchdog-credential "<url>"]` | Your own credential settings for that URL, masked, while read-only mode is active        |
 
 ## Uninstall
 
@@ -216,8 +246,16 @@ For the snap, see [Uninstall](docs/snap-specifics.md#uninstall) in the snap note
   sandbox**. A process that can read your SSH keys can still push by explicitly specifying a URL, and a process could
   also unmask the saved original URL in `.git/config`.
 
-- While read-only mode is active, the read-only token is stored in the repositories' `.git/config`. This file is
-  typically readable by other local users, so use a token with read-only permissions only.
+- The read-only token stays in git-watchdog's config file (mode `600`) and is never written to a repository. While
+  read-only mode is active, any process that asks Git for credentials (for example `git credential fill`) still gets
+  it, so use a token with read-only permissions only.
+
+- The credential helper needs Git 2.9 or newer. If git-watchdog is removed (for example the snap) while read-only mode
+  is active, the repositories keep pointing at a helper that no longer exists. Run `git watchdog uninstall` first.
+
+- If the server redirects a fetch to another URL (for example after a project was moved or renamed), Git asks for
+  credentials for the new URL, which the credential section does not cover, and the fetch fails to authenticate.
+  Point the remote at the project's current URL.
 
 - Tokens are never written to the log or displayed by `status`.
 

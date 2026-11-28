@@ -35,6 +35,13 @@ Without a desktop session, such as over SSH, the daemon starts the first time yo
 
   Use `git watchdog logs` to read it.
 
+## Credential helper
+
+While read-only mode is active, repositories use `/snap/bin/git-watchdog credential` as the credential helper for
+their read-only URLs (see [How it works](../README.md#how-it-works)). That path stays the same across snap updates, and
+the helper reads the token from the snap's own config. It uses the `network` interface, which snapd connects
+automatically.
+
 ## Repository access
 
 The `home` interface covers repositories under `$HOME`, but not repositories inside hidden top-level directories.
@@ -60,7 +67,8 @@ git watchdog uninstall
 sudo snap remove git-watchdog
 ```
 
-`git watchdog uninstall` stops the daemon and restores every remote. If you created the completion link described in
+`git watchdog uninstall` stops the daemon and restores every remote, including the credential settings. Run it before
+removing the snap: otherwise repositories that are in read-only mode keep pointing at `/snap/bin/git-watchdog`. If you created the completion link described in
 [Bash completion](#bash-completion), remove it as well:
 
 ```bash
